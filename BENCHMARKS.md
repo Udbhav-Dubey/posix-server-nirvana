@@ -15,21 +15,23 @@ These numbers measure the server's request parse/dispatch/write path on one mach
 
 ## 1. The `listen()` backlog bug
 
-The server used `listen(server_socket, 10)`. At 100 concurrent clients the accept queue overflowed and the kernel dropped connections. Clients retried after ~1 s, then ~3 s, which produced a huge tail latency while the median stayed at 1 ms.
+The server used `listen(server_socket, 10)`. At 100 concurrent clients the accept queue overflowed and the kernel dropped connections. The dropped clients retry after a delay, so throughput looks fine but a few requests wait seconds.
 
-`ab -n 50000 -c 100`:
+Method: for each build, start a **fresh** server, run `ab -n 50000 -c 100`, and read the change in the kernel's `TcpExtListenOverflows` counter across the run. Five fresh starts per build. "Worst" is the longest request in `ab`'s Total column.
 
-| | Backlog 10 | Backlog fixed |
-|---|---|---|
-| Requests/sec | 6,548 | 21,665 |
-| Worst request | 7,631 ms | 7 ms |
-| Worst connect time | 1,057 ms | 3 ms |
-| `TcpExtListenOverflows` / `TcpExtListenDrops` | 464 | 464 (unchanged) |
+| Run | Backlog 10: req/s | worst | new overflows | `SOMAXCONN`: req/s | worst | new overflows |
+|---|---|---|---|---|---|---|
+| 1 | 18,343 | 2,721 ms | 288 | 23,091 | 6 ms | 0 |
+| 2 | 22,925 | 1,446 ms | 190 | 22,895 | 7 ms | 0 |
+| 3 | 22,870 | 1,857 ms | 228 | 23,090 | 6 ms | 0 |
+| 4 | 22,054 | 1,242 ms | 210 | 22,878 | 6 ms | 0 |
+| 5 | 23,033 | 1,222 ms | 199 | 23,118 | 7 ms | 0 |
 
-- The counters (`nstat -az TcpExtListenOverflows TcpExtListenDrops`) are cumulative since boot. The evidence is that they stopped climbing after the fix, not that 464 drops happened in one run.
-- The benchmark run used a backlog of 1024. The committed code uses `SOMAXCONN` (4096 on this machine, from `/proc/sys/net/core/somaxconn`).
-- A 1,064 ms connect outlier also showed up once in a 50k-request run at c=20 with the old backlog. After the fix, the worst request at c=20 was 3 ms.
-- The old thread-per-connection version had the same `listen(..., 10)` line.
+- **The effect is tail latency, not throughput.** Median req/s is 22.9k vs 23.1k. The worst request was 1.2-2.7 s with a backlog of 10 in every run, and 6-7 ms with `SOMAXCONN` in every run.
+- **Drops are real and repeatable.** 190-288 dropped connections per run with a backlog of 10, and none in five runs with `SOMAXCONN` (4096 on this machine, from `/proc/sys/net/core/somaxconn`).
+- A single earlier run with the old backlog looked worse (about 6.5k req/s, 7.6 s worst request). It did not repeat in these ten fresh starts, so it is not used as a headline number.
+- Once a backlog-10 server had warmed up, a second `ab` run against the same process showed no new drops. Fresh starts are what expose the bug, so the test restarts the server every time.
+- The old thread-per-connection version's source also has `listen(..., 10)`. Its c=100 run in section 3 showed no multi-second stall.
 
 ## 2. Against nginx
 
@@ -46,7 +48,7 @@ Logging cost: an earlier run with per-request printing enabled did 19,276 req/s 
 
 ## 3. poll() vs thread-per-connection
 
-The old version spawns a detached `std::thread` per connection (one `recv`, one `send`, close). The current version uses a single thread with `poll()`. Both use the fixed backlog here.
+The old version spawns a detached `std::thread` per connection (one `recv`, one `send`, close). The current version uses a single thread with `poll()`.
 
 Memory with 500 idle connections (`ps -o rss=,vsz=,nlwp=`):
 
@@ -92,11 +94,27 @@ ab -n 50000 -c 100 http://127.0.0.1:28333/
 nstat -az TcpExtListenOverflows TcpExtListenDrops
 ```
 
+For the backlog test, restart the server before every run (a warmed-up server can hide the drops):
+
+```bash
+for i in 1 2 3 4 5; do
+  pkill nirvana; sleep 2
+  ./build/nirvana > /dev/null 2>&1 &
+  sleep 1
+  o1=$(nstat -az TcpExtListenOverflows | awk '/Overflows/{print $2}')
+  ab -n 50000 -c 100 http://127.0.0.1:28333/ 2>/dev/null | awk '/Requests per second/{r=$4} /Total:/{m=$NF} END{printf "req/s %s  worst %s ms  ", r, m}'
+  o2=$(nstat -az TcpExtListenOverflows | awk '/Overflows/{print $2}')
+  echo "new overflows: $((o2-o1))"
+done
+pkill nirvana
+```
+
 Run one server at a time (both versions use port 28333).
 
 ## Caveats
 
 - Loopback on one machine, `ab` sharing the CPU, one small static file.
 - Results from separate runs differ by a few percent.
-- `nstat` counters are cumulative since boot.
+- `nstat` counters are cumulative since boot, so the backlog test reports the change per run.
+- The backlog test is five runs per build. It shows a clear gap, but it is a small sample on one machine.
 - epoll is not implemented yet, so there are no epoll numbers.

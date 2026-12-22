@@ -94,13 +94,13 @@ About the same as nginx on a small static file, with zero failed requests and p9
 
 ### The `listen()` backlog bug (found by benchmarking, now fixed)
 
-At c=100 the server used to collapse. The cause was `listen(fd, 10)`: the accept queue was only 10 deep, so the kernel dropped connections and clients retried after 1 s, 3 s and so on. Confirmed with the kernel counters `TcpExtListenOverflows` / `TcpExtListenDrops`, which stopped climbing after the fix.
+With `listen(fd, 10)` the accept queue was only 10 deep, so at 100 concurrent clients the kernel dropped connections and the clients had to retry. Throughput looked fine, but the slowest request took over a second. Confirmed with the kernel counter `TcpExtListenOverflows`. Five fresh server starts per build, `ab -n 50000 -c 100`:
 
-| `ab -n 50000 -c 100` | Backlog 10 | Backlog `SOMAXCONN` |
+| | Backlog 10 | Backlog `SOMAXCONN` |
 |---|---|---|
-| Requests/sec | 6,548 | 21,665 |
-| Worst request | 7,631 ms | 7 ms |
-| Worst connect time | 1,057 ms | 3 ms |
+| Worst request | 1,222-2,721 ms (every run) | 6-7 ms (every run) |
+| Dropped connections per run | 190-288 | 0 |
+| Requests/sec (median) | 22.9k | 23.1k |
 
 ### poll() vs the old thread-per-connection version
 
@@ -113,7 +113,7 @@ At c=100 the server used to collapse. The cause was `listen(fd, 10)`: the accept
 ### Observations
 
 - Throughput stays flat (~21-22k req/s) from c=10 to c=100, with zero failed requests.
-- The backlog bug barely moved the median. It showed up as a 7.6 s worst case, so always look at max and percentiles, not just the mean.
+- The backlog bug barely moved throughput. It showed up as a 1-3 s worst case, so always look at max and percentiles, not just the mean.
 - These numbers measure the request parse/dispatch/write path on loopback, not real network conditions.
 
 ---
